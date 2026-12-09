@@ -530,9 +530,9 @@
             <div class="text-center space-y-1">
                 <h3 class="font-cute font-bold text-2xl text-[#838F58] flex items-center justify-center gap-2">
                     <i data-lucide="qr-code" class="w-6 h-6"></i>
-                    <span>เติมเงินอัตโนมัติ (ตรวจสลิป API)</span>
+                    <span>เติมเงินอัตโนมัติ (สแกน QR สลิปฟรี)</span>
                 </h3>
-                <p class="text-xs text-[#838F58]/80 font-medium">โอนเงินแล้วแนบสลิป ระบบตรวจสอบยอดและเติมเครดิตให้อัตโนมัติทันทีค่ะ</p>
+                <p class="text-xs text-[#838F58]/80 font-medium">โอนเงินแล้วแนบสลิป ระบบอ่าน QR Code ตรวจสอบสลิปซ้ำและเติมเครดิตทันทีค่ะ</p>
             </div>
 
             <div class="bg-[#FCE5EA] border border-[#838F58]/45 rounded-2xl p-4 text-center space-y-2.5">
@@ -545,7 +545,7 @@
             </div>
 
             <div class="space-y-2">
-                <label class="block text-xs font-bold text-[#838F58]">ระบุจำนวนเงินที่โอน (บาท) <span class="text-[11px] font-medium opacity-80">(ระบบจะปรับยอดตามสลิปจริงให้อัตโนมัติ)</span></label>
+                <label class="block text-xs font-bold text-[#838F58]">ระบุจำนวนเงินที่โอน (บาท) <span class="text-[11px] font-medium opacity-80">(กรุณากรอกให้ตรงกับยอดในสลิป)</span></label>
                 <div class="grid grid-cols-4 gap-2">
                     <button type="button" onclick="setTopupAmount(20)" class="py-1.5 rounded-xl bg-[#FCE5EA] hover:bg-[#838F58] hover:text-[#F9D1D9] border border-[#838F58]/45 font-bold text-xs cursor-pointer">20 ฿</button>
                     <button type="button" onclick="setTopupAmount(50)" class="py-1.5 rounded-xl bg-[#FCE5EA] hover:bg-[#838F58] hover:text-[#F9D1D9] border border-[#838F58]/45 font-bold text-xs cursor-pointer">50 ฿</button>
@@ -861,22 +861,32 @@
         // ฟังก์ชันถอดรหัส PromptPay Slip Mini-QR (EMVCo TLV) เพื่อดึงรหัสธนาคารและเลขที่อ้างอิง (transRef)
         function parseBankSlipQrPayload(qrText) {
             if (!qrText || typeof qrText !== 'string') return null;
-            // สลิปโอนเงินธนาคารไทย (Mini-QR) จะขึ้นต้นด้วยแท็ก 004100060000010103...
-            const idx = qrText.indexOf('00060000010103');
-            if (idx === -1) return null;
-            try {
-                const sub = qrText.substring(idx + 14);
-                const bankCode = sub.substring(0, 3);
-                // แท็ก 02 คือรหัสอ้างอิงธุรกรรม (transRef)
-                if (sub.substring(3, 5) !== '02') return null;
-                const refLen = parseInt(sub.substring(5, 7), 10);
-                if (!refLen || isNaN(refLen)) return null;
-                const transRef = sub.substring(7, 7 + refLen);
-                if (!transRef || transRef.length < 8) return null;
-                return { bankCode, transRef, rawQr: qrText };
-            } catch (e) {
-                return null;
+            const cleanQr = qrText.trim();
+            // 1. สลิปโอนเงินธนาคารไทย (Mini-QR) จะมีแท็ก 00060000010103 ตามด้วยรหัสธนาคาร 3 หลัก และแท็ก 02 (transRef)
+            const idx = cleanQr.indexOf('00060000010103');
+            if (idx !== -1) {
+                try {
+                    const sub = cleanQr.substring(idx + 14);
+                    const bankCode = sub.substring(0, 3);
+                    if (sub.substring(3, 5) === '02') {
+                        const refLen = parseInt(sub.substring(5, 7), 10);
+                        if (refLen && !isNaN(refLen)) {
+                            const transRef = sub.substring(7, 7 + refLen);
+                            if (transRef && transRef.length >= 6) {
+                                return { bankCode, transRef, rawQr: cleanQr };
+                            }
+                        }
+                    }
+                } catch (e) {}
             }
+            // 2. กรณี QR สลิปรูปแบบมาตรฐานธนาคารอื่นๆ ที่ขึ้นต้นด้วย 0041 หรือ 0046
+            if ((cleanQr.startsWith('0041') || cleanQr.startsWith('0046') || cleanQr.startsWith('004')) && cleanQr.length >= 25) {
+                const fallbackRef = cleanQr.substring(18, Math.min(cleanQr.length - 4, 45)).replace(/[^a-zA-Z0-9]/g, '');
+                if (fallbackRef.length >= 8) {
+                    return { bankCode: cleanQr.substring(18, 21), transRef: fallbackRef, rawQr: cleanQr };
+                }
+            }
+            return null;
         }
 
         // สแกนหา QR Code จากรูปภาพสลิปบนหน้าเว็บ
@@ -936,7 +946,7 @@
             // ====================================================================
             // โหมดที่ 1: อ่าน QR Code บนสลิปอัตโนมัติฟรี 100% (ไม่ต้องใช้ API Key)
             // ====================================================================
-            if (provider === 'free_qr') {
+            if (provider === 'free_qr' || !storeData.settings.slipApiKey) {
                 if (amountInput < 1) {
                     showToast('กรุณาระบุจำนวนเงินที่โอนให้ตรงกับสลิปค่ะ');
                     return;
