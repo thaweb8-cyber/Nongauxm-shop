@@ -25,6 +25,8 @@
 
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- jsQR สำหรับอ่าน QR Code บนสลิปธนาคารอัตโนมัติฟรี 100% -->
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
 
     <style>
         /* รองรับไฟล์ฟอนต์ HumPlengDEMO.ttf หากวางไว้ในโฟลเดอร์เดียวกัน พร้อมฟอนต์สำรองลายมือไทย-อังกฤษสไตล์เดียวกัน */
@@ -727,7 +729,7 @@
         // วางลิงก์ Google Apps Script (/exec) ของคุณในเครื่องหมายคำพูดด้านล่างนี้
         // เพื่อให้ Chrome, Safari และมือถือทุกเครื่องดึงข้อมูลจากชีตเดียวกันอัตโนมัติค่ะ
         // ============================================================================
-        const DEFAULT_GOOGLE_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwi7T8_5B3u_UTzOKS207HIviUt6zCsH1J545DFhxYOHPCTXpqoTpkO6fGUCcK5_opZ/exec';
+        const DEFAULT_GOOGLE_SCRIPT_URL = 'วางลิงก์_exec_ของคุณที่นี่';
 
         // ============================================================================
         // ค่าเริ่มต้นของร้าน PRIYANUCH & ฐานข้อมูลจำลอง + Google Sheets Sync
@@ -774,7 +776,7 @@
             shopLineId: '@052dotvf',
             contactUrl: 'https://line.me/ti/p/b_4AcEUEnY',
             bgMusicUrl: '',
-            slipApiProvider: 'thunder',
+            slipApiProvider: 'free_qr',
             slipApiKey: '',
             slipBranchId: '',
             strictReceiverCheck: true,
@@ -856,6 +858,68 @@
             reader.readAsDataURL(file);
         }
 
+        // ฟังก์ชันถอดรหัส PromptPay Slip Mini-QR (EMVCo TLV) เพื่อดึงรหัสธนาคารและเลขที่อ้างอิง (transRef)
+        function parseBankSlipQrPayload(qrText) {
+            if (!qrText || typeof qrText !== 'string') return null;
+            // สลิปโอนเงินธนาคารไทย (Mini-QR) จะขึ้นต้นด้วยแท็ก 004100060000010103...
+            const idx = qrText.indexOf('00060000010103');
+            if (idx === -1) return null;
+            try {
+                const sub = qrText.substring(idx + 14);
+                const bankCode = sub.substring(0, 3);
+                // แท็ก 02 คือรหัสอ้างอิงธุรกรรม (transRef)
+                if (sub.substring(3, 5) !== '02') return null;
+                const refLen = parseInt(sub.substring(5, 7), 10);
+                if (!refLen || isNaN(refLen)) return null;
+                const transRef = sub.substring(7, 7 + refLen);
+                if (!transRef || transRef.length < 8) return null;
+                return { bankCode, transRef, rawQr: qrText };
+            } catch (e) {
+                return null;
+            }
+        }
+
+        // สแกนหา QR Code จากรูปภาพสลิปบนหน้าเว็บ
+        function decodeSlipQrFromImage(dataUrl) {
+            return new Promise((resolve) => {
+                if (typeof jsQR !== 'function') {
+                    resolve(null);
+                    return;
+                }
+                const img = new Image();
+                img.onload = function() {
+                    const canvas = document.createElement('canvas');
+                    const ctx = canvas.getContext('2d');
+                    // ลองสแกนทั้งขนาดเต็มและขยายมุมขวาล่าง (ตำแหน่ง QR สลิปธนาคาร)
+                    const scales = [1, 1.5];
+                    for (let s of scales) {
+                        canvas.width = Math.floor(img.width * s);
+                        canvas.height = Math.floor(img.height * s);
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                        const code = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: 'attemptBoth' });
+                        if (code && code.data) {
+                            resolve(code.data);
+                            return;
+                        }
+                    }
+                    // ลองครอปเฉพาะครึ่งล่างขวาของสลิป (กรณี QR เล็ก)
+                    const cropX = Math.floor(img.width * 0.45);
+                    const cropY = Math.floor(img.height * 0.45);
+                    const cropW = img.width - cropX;
+                    const cropH = img.height - cropY;
+                    canvas.width = cropW * 2;
+                    canvas.height = cropH * 2;
+                    ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, canvas.width, canvas.height);
+                    const cropData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const cropCode = jsQR(cropData.data, cropData.width, cropData.height, { inversionAttempts: 'attemptBoth' });
+                    resolve(cropCode && cropCode.data ? cropCode.data : null);
+                };
+                img.onerror = () => resolve(null);
+                img.src = dataUrl;
+            });
+        }
+
         async function submitAutoTopupVerify() {
             playCuteClickSound();
             if (!currentUser) return;
@@ -864,6 +928,97 @@
                 return;
             }
 
+            const provider = (storeData.settings.slipApiProvider || 'free_qr').toLowerCase();
+            const amountInput = Math.max(0, Number(document.getElementById('topupAmountInput').value || 0));
+            const btn = document.getElementById('submitAutoTopupBtn');
+            const btnText = document.getElementById('submitAutoTopupBtnText');
+
+            // ====================================================================
+            // โหมดที่ 1: อ่าน QR Code บนสลิปอัตโนมัติฟรี 100% (ไม่ต้องใช้ API Key)
+            // ====================================================================
+            if (provider === 'free_qr') {
+                if (amountInput < 1) {
+                    showToast('กรุณาระบุจำนวนเงินที่โอนให้ตรงกับสลิปค่ะ');
+                    return;
+                }
+                if (btn) btn.disabled = true;
+                if (btnText) btnText.textContent = 'กำลังสแกน QR Code บนสลิป...';
+
+                try {
+                    const qrRaw = await decodeSlipQrFromImage(selectedSlipBase64);
+                    if (!qrRaw) {
+                        showToast('ไม่พบ QR Code บนสลิป กรุณาอัปโหลดรูปสลิปต้นฉบับที่เห็น QR ชัดเจนค่ะ');
+                        return;
+                    }
+
+                    const parsedSlip = parseBankSlipQrPayload(qrRaw);
+                    if (!parsedSlip || !parsedSlip.transRef) {
+                        showToast('QR Code นี้ไม่ใช่สลิปโอนเงินของธนาคารที่รองรับค่ะ');
+                        return;
+                    }
+
+                    // เช็กสลิปซ้ำในเครื่องก่อน
+                    const isDupLocal = storeData.topupLogs.some(t => t.transRef && String(t.transRef) === parsedSlip.transRef);
+                    if (isDupLocal) {
+                        showToast('สลิปนี้ถูกใช้งานไปแล้วค่ะ (รหัสอ้างอิงซ้ำ: ' + parsedSlip.transRef + ')');
+                        return;
+                    }
+
+                    // ถ้าเชื่อม Google Sheets ไว้ ให้เช็กสลิปซ้ำข้ามเครื่องและบันทึกลงชีตด้วย
+                    const scriptUrl = getActiveScriptUrl();
+                    if (scriptUrl && scriptUrl.includes('/exec')) {
+                        const res = await fetch(scriptUrl, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                            body: JSON.stringify({
+                                action: 'verifyFreeQrSlip',
+                                payload: {
+                                    username: currentUser.username,
+                                    amount: amountInput,
+                                    transRef: parsedSlip.transRef,
+                                    bankCode: parsedSlip.bankCode
+                                }
+                            })
+                        });
+                        const result = await res.json();
+                        if (result.status !== 'success') {
+                            showToast(result.message || 'สลิปนี้ถูกใช้งานไปแล้วในระบบค่ะ');
+                            return;
+                        }
+                    }
+
+                    const userRecord = storeData.users.find(u => u.username === currentUser.username);
+                    if (userRecord) {
+                        userRecord.balance = Number(userRecord.balance || 0) + amountInput;
+                    }
+                    storeData.topupLogs.unshift({
+                        id: 'top_' + Date.now(),
+                        username: currentUser.username,
+                        amount: amountInput,
+                        transRef: parsedSlip.transRef,
+                        bankCode: parsedSlip.bankCode,
+                        status: 'approved',
+                        createdAt: new Date().toLocaleString('th-TH')
+                    });
+                    saveStoreData();
+                    syncToGoogleSheet(false);
+                    updateAuthUI();
+                    closeModal('topupModal');
+                    showToast(`สแกน QR สลิปสำเร็จ! เติมเครดิต +${amountInput.toFixed(2)} ฿ เรียบร้อยแล้วค่ะ`);
+                    openHistoryModal('topups');
+                } catch (err) {
+                    console.error('Free QR verify error:', err);
+                    showToast('เกิดข้อผิดพลาดในการอ่าน QR สลิป กรุณาลองใหม่อีกครั้งค่ะ');
+                } finally {
+                    if (btn) btn.disabled = false;
+                    if (btnText) btnText.textContent = 'ตรวจสอบสลิปและเติมเงินอัตโนมัติ';
+                }
+                return;
+            }
+
+            // ====================================================================
+            // โหมดที่ 2: ตรวจสลิปผ่าน API (Slip2Go / Thunder / SlipOK / EasySlip)
+            // ====================================================================
             const scriptUrl = getActiveScriptUrl();
             const apiKey = (storeData.settings.slipApiKey || '').trim();
 
@@ -876,8 +1031,6 @@
                 return;
             }
 
-            const btn = document.getElementById('submitAutoTopupBtn');
-            const btnText = document.getElementById('submitAutoTopupBtnText');
             if (btn) btn.disabled = true;
             if (btnText) btnText.textContent = 'กำลังตรวจสอบสลิปกับธนาคาร...';
 
@@ -890,7 +1043,7 @@
                         payload: {
                             username: currentUser.username,
                             slipBase64: selectedSlipBase64,
-                            provider: storeData.settings.slipApiProvider || 'thunder',
+                            provider: provider,
                             apiKey: apiKey,
                             branchId: (storeData.settings.slipBranchId || '').trim(),
                             expectedReceiverName: storeData.settings.bankAccountName || 'ชลธิชา บุญประเสริฐ',
@@ -1999,10 +2152,20 @@
                                     <div>
                                         <label class="block mb-1 font-bold">ผู้ให้บริการ API ตรวจสลิป</label>
                                         <select id="setSlipApiProvider" class="w-full px-3 py-2 rounded-xl border bg-[#FCE5EA]">
-                                            <option value="thunder" ${(s.slipApiProvider || 'thunder') === 'thunder' ? 'selected' : ''}>Thunder Solution (แนะนำ)</option>
-                                            <option value="slipok" ${s.slipApiProvider === 'slipok' ? 'selected' : ''}>SlipOK</option>
-                                            <option value="easyslip" ${s.slipApiProvider === 'easyslip' ? 'selected' : ''}>EasySlip</option>
+                                            <option value="free_qr" ${(s.slipApiProvider || 'free_qr') === 'free_qr' ? 'selected' : ''}>อ่าน QR Code บนสลิปฟรี 100% (ไม่ต้องใช้ API)</option>
+                                            <option value="slip2go" ${s.slipApiProvider === 'slip2go' ? 'selected' : ''}>Slip2Go (API)</option>
+                                            <option value="thunder" ${s.slipApiProvider === 'thunder' ? 'selected' : ''}>Thunder Solution (API)</option>
+                                            <option value="slipok" ${s.slipApiProvider === 'slipok' ? 'selected' : ''}>SlipOK (API)</option>
+                                            <option value="easyslip" ${s.slipApiProvider === 'easyslip' ? 'selected' : ''}>EasySlip (API)</option>
                                         </select>
+                                    </div>
+                                    <div>
+                                        <label class="block mb-1 font-bold">Branch ID (เฉพาะ SlipOK ถ้ามี)</label>
+                                        <input type="text" id="setSlipBranchId" value="${s.slipBranchId || ''}" placeholder="เช่น 12345 (Slip2Go/Thunder เว้นว่าง)" class="w-full px-3 py-2 rounded-xl border bg-[#FCE5EA]">
+                                    </div>
+                                    <div class="sm:col-span-2">
+                                        <label class="block mb-1 font-bold">API Key / Secret Key ตรวจสลิป</label>
+                                        <input type="password" id="setSlipApiKey" value="${s.slipApiKey || ''}" placeholder="วาง Secret Key / API Key จาก Slip2Go" class="w-full px-3 py-2 rounded-xl border bg-[#FCE5EA]">
                                     </div>
                                     <div>
                                         <label class="block mb-1 font-bold">Branch ID (เฉพาะ SlipOK ถ้ามี)</label>
